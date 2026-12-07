@@ -305,7 +305,11 @@ class DataIngestionApp:
                         bf_key = self._normalize_doc_rel_path(bf_path, files_dir)
                         if bf_key in produced or self.state.is_doc_file_done(bf_key):
                             continue
-                        if self._index_plain_text_fallback(bf_path, bf_key):
+                        # 1) Docling again, reading PDF text via pypdfium2 instead of
+                        #    docling-parse (keeps headings, paragraphs, page provenance).
+                        # 2) Last resort: raw page text.
+                        if (self._index_docling_pypdfium_retry(bf_path, bf_key)
+                                or self._index_plain_text_fallback(bf_path, bf_key)):
                             round_indexed_sources += 1
                 except Exception as e:
                     if batch_files:
@@ -440,7 +444,12 @@ class DataIngestionApp:
         print()
         logging.info("Ingestion complete.")
 
-    def _build_docling_converter(self):
+    def _build_docling_converter(self, pdf_backend=None):
+        """
+        Build the Docling converter. `pdf_backend` overrides Docling's default PDF
+        text backend (docling-parse), e.g. PyPdfiumDocumentBackend for PDFs whose
+        fonts docling-parse cannot decode.
+        """
         from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
         from docling.datamodel.base_models import InputFormat
         from docling.datamodel.pipeline_options import PdfPipelineOptions
@@ -529,9 +538,12 @@ class DataIngestionApp:
         pdf_opts.do_ocr = bool(getattr(self.config, "docling_do_ocr", True))
         logging.info(f"Docling PDF options: do_ocr={pdf_opts.do_ocr}, num_threads={num_threads}")
 
-        return DocumentConverter(
-            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_opts)}
+        pdf_format = (
+            PdfFormatOption(pipeline_options=pdf_opts, backend=pdf_backend)
+            if pdf_backend is not None
+            else PdfFormatOption(pipeline_options=pdf_opts)
         )
+        return DocumentConverter(format_options={InputFormat.PDF: pdf_format})
 
     def get_docling_loaders(self, directory_path: str) -> list[DoclingLoader]:
         """
@@ -639,6 +651,8 @@ class DataIngestionApp:
                 chunker = None
 
         converter = self._build_docling_converter()
+        # Kept for the pypdfium2 retry of PDFs that yield no chunks
+        self._docling_chunker = chunker
 
         # If no tokenizer backend is available, fall back to MARKDOWN export
         if chunker is None:
@@ -858,6 +872,52 @@ class DataIngestionApp:
             if not isinstance(d.metadata, dict):
                 d.metadata = {}
             d.metadata.update(meta)
+
+    def _index_docling_pypdfium_retry(self, path: Path, rel_key: str) -> bool:
+        """
+        Re-run Docling on a PDF that produced no chunks, using the pypdfium2 PDF
+        backend instead of docling-parse. Layout analysis and HybridChunker still run,
+        so chunks keep headings, paragraph items and page/bbox provenance.
+        Returns True if the file was indexed and marked done.
+        """
+        chunker = getattr(self, "_docling_chunker", None)
+        if path.suffix.lower() != ".pdf" or not path.exists() or chunker is None:
+            return False
+
+        logging.warning(
+            "Docling produced no chunks for %s; retrying Docling with the pypdfium2 PDF backend.", rel_key
+        )
+        try:
+            if getattr(self, "_pypdfium_converter", None) is None:
+                from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
+                self._pypdfium_converter = self._build_docling_converter(pdf_backend=PyPdfiumDocumentBackend)
+
+            loader = DoclingLoader(
+                file_path=[str(path)],
+                export_type=ExportType.DOC_CHUNKS,
+                chunker=chunker,
+                converter=self._pypdfium_converter,
+            )
+            parts = [d for d in (loader.load() or []) if (d.page_content or "").strip()]
+            if not parts:
+                logging.warning("pypdfium2 Docling retry also produced no chunks for %s.", rel_key)
+                return False
+
+            for d in parts:
+                if not isinstance(d.metadata, dict):
+                    d.metadata = {}
+                d.metadata["pdf_backend"] = "pypdfium2"
+            self._apply_remote_source_metadata(parts, rel_key)
+            self._apply_content_metadata(parts, rel_key)
+            self.indexer.index_documents(parts, cleanup_mode="incremental")
+            self.state.mark_doc_file_done(rel_key)
+            logging.info(
+                "Indexed %s via Docling pypdfium2 retry with %s chunk(s) and marked done.", rel_key, len(parts)
+            )
+            return True
+        except Exception as e:
+            logging.error(f"Docling pypdfium2 retry failed for {rel_key}: {e}")
+            return False
 
     def _index_plain_text_fallback(self, path: Path, rel_key: str) -> bool:
         """
